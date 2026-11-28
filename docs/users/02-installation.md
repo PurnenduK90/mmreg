@@ -6,6 +6,20 @@
 
 ## Installing the CLI Binary
 
+### Prebuilt Binaries (GitHub Releases)
+
+Every [release](https://github.com/PurnenduK90/mmreg/releases) has the CLI for each target in
+[`targets.txt`](../../targets.txt) as `mmreg-<version>-<target>.tar.gz`, with `SHA256SUMS`. The
+prebuilt CLI is a bring-up tool, built with the `debug` feature (`/dev/mem` access for addresses
+outside UIO regions); build from source for release images. The static `musl` builds run on any
+root filesystem:
+
+```sh
+wget https://github.com/PurnenduK90/mmreg/releases/download/v1.4.1/mmreg-1.4.1-aarch64-unknown-linux-musl.tar.gz
+tar -xzf mmreg-1.4.1-aarch64-unknown-linux-musl.tar.gz
+scp mmreg-1.4.1-aarch64-unknown-linux-musl/mmreg root@board:/usr/local/bin/
+```
+
 ### Using Cargo (from Crates.io)
 ```sh
 cargo install mmreg
@@ -41,7 +55,7 @@ cargo build --release -p mmreg-capi --features debug # also /dev/mem, for bring-
 
 Its header is `bindings/c/include/mmreg.h` and its pkg-config file `bindings/c/mmreg.pc`.
 
-The prebuilt binaries (`just build-targets`) are built with `debug`.
+The prebuilt release binaries (`just build-targets`, packaged by `just dist`) are built with `debug`.
 
 ---
 
@@ -69,9 +83,11 @@ cargo add mmreg --no-default-features    # without profile file parsing
 The Python package (`bindings/python`) is pure Python over `libmmreg.so` and installs with `pip`
 in one of two ways.
 
-**A wheel that bundles `libmmreg.so`** (development hosts, boards without the C library). Build it
-in a checkout of this repository; a target CPU other than the host's needs
-[`cross`](https://github.com/cross-rs/cross):
+**A wheel that bundles `libmmreg.so`** (development hosts, boards without the C library). Every
+[release](https://github.com/PurnenduK90/mmreg/releases) has one per glibc target
+(`mmreg-1.4.1-py3-none-linux_aarch64.whl`, `_armv7l`, `_x86_64`, `_riscv64`); copy it to the
+board and `pip install` it. Or build it in a checkout of this repository; a target CPU other than
+the host's needs [`cross`](https://github.com/cross-rs/cross):
 
 ```sh
 just python-wheel                                   # this machine: target/wheels/mmreg-1.4.1-py3-none-linux_x86_64.whl
@@ -293,7 +309,7 @@ By default, `/dev/uioN` nodes are created as `root:root 0600`. Use a `udev` rule
 SUBSYSTEM=="uio", ATTR{name}=="my_block", GROUP="hwaccess", MODE="0660"
 
 # Read-only access (0640) for monitoring / version-reader tools
-SUBSYSTEM=="uio", ATTR{name}==" telemetry_block", GROUP="monitors", MODE="0640"
+SUBSYSTEM=="uio", ATTR{name}=="telemetry_block", GROUP="monitors", MODE="0640"
 ```
 
 `mmreg read` and `Device::uio("...").read_only()` open `/dev/uioN` with `O_RDONLY` and map it with

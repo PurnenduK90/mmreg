@@ -28,14 +28,14 @@ def main() -> None:
             d.write_u32(0x10, d.read_u32(0x00))
 
         # Inline register definitions: access fields by name.
-        d.define("CTRL", offset=0x00, fields={"EN": "0", "MODE": "7:4"})
+        d.define("CTRL", at=0x00, fields={"EN": "0", "MODE": "7:4"})
         d.CTRL.EN = True  # 1-bit fields accept bool
         d.CTRL.MODE = 3
         print(f"CTRL = {int(d.CTRL):#010x}: EN = {int(d.CTRL.EN)}, MODE = {int(d.CTRL.MODE)}")
 
         # Write-1-to-clear fields: every field write is a masked read-modify-write, so clearing
         # DONE keeps the read-write IRQ_EN and writes 0 to ERR, leaving a pending ERR alone.
-        d.define("ISR", offset=0x0C, fields={"DONE": "0", "ERR": "1", "IRQ_EN": "8"}, w1c={"DONE", "ERR"})
+        d.define("ISR", at=0x0C, fields={"DONE": "0", "ERR": "1", "IRQ_EN": "8"}, w1c={"DONE", "ERR"})
         d.ISR.IRQ_EN = 1
         written = d.ISR.DONE.write(1)
         print(f"clearing ISR.DONE wrote {written:#010x} (IRQ_EN kept, ERR written as 0)")

@@ -82,7 +82,7 @@ and reset controllers are programmed directly (`CRL_APB`, `CRF_APB`, `PMU_GLOBAL
 UltraScale+). A profile lists register checks that must hold first:
 $$\text{read}(\text{addr}) \ \& \ \text{mask} = \text{expected} \ \& \ \text{mask}$$
 
-### Example: Zynq UltraScale+ GEM3 Ethernet (`zynqmp_gem3.json`)
+### Example: Zynq UltraScale+ GEM3 Ethernet ([`zynqmp_gem3.json`](../../examples/profiles/zynqmp_gem3.json))
 
 Before touching GEM3 (`0xFF0E_0000`), its reference clock must be active and its reset deasserted
 in the low-power-domain clock and reset controller (`CRL_APB`, `0xFF5E_0000`):

@@ -1,0 +1,18 @@
+{
+  "name": "ZynqMP_GEM3",
+  "x-description": "Zynq UltraScale+ GEM3 Ethernet (0xFF0E_0000): reference clock running and reset released in CRL_APB before any access. Use: mmreg --validate zynqmp_gem3.json read 0xFF0E_0000",
+  "checks": [
+    {
+      "name": "GEM3 reference clock active (CRL_APB.GEM3_REF_CTRL)",
+      "addr": "0xFF5E_005C",
+      "mask": "0x0200_0000",
+      "expected": "0x0200_0000"
+    },
+    {
+      "name": "GEM3 reset deasserted (CRL_APB.RST_LPD_IOU0)",
+      "addr": "0xFF5E_0238",
+      "mask": "0x8",
+      "expected": "0x0"
+    }
+  ]
+}

@@ -192,3 +192,14 @@
         * Clocks (`clk_summary`) are checked after opening too (`check_clocks_held`): a clock managed by runtime PM is gated while the device is suspended, which would refuse an idle device with `[E_ZOMBIE_CLOCK_GATED]`
     * `[E_ZOMBIE_RUNTIME_PM]` says the kernel could not resume the device; it and `[E_ZOMBIE_SUPPLIER_PM]` suggest `dmesg`
     * Documentation: `docs/users/05-safety-and-preflight.md`, `06-troubleshooting.md`, `docs/developers/01-architecture.md`, `03-preflight-internals.md` §1a
+    * Release pipeline (`justfile`, `.github/workflows/`)
+        * CI jobs run only `just` recipes; tool versions (`ruff_version`, `msrv`) are pinned once in the `justfile`, so a failing job reproduces locally with the same command
+        * `just setup` installs the missing tools (Rust components, `cargo-llvm-cov`, the pinned `ruff` in `target/tools/ruff`); new recipes `msrv`, `test-python-oldest`, `setup-cross`, `release-check <tag>` and `dist`
+        * Release workflow (`publish.yml`, on a `v*.*.*` tag): the whole CI pipeline, `just release-check`, `just dist`, `cargo publish --locked`, then a GitHub release with the CLI for every target in `targets.txt`, a Python wheel per glibc target and `SHA256SUMS` (the publish job previously failed at `just lint`: it never installed `ruff`)
+        * CI also runs on pushes to `dev`; the `test` job adds `package-check`
+        * The crate package lists its files (`include`): no `.github/`, `bindings/`, `justfile` or `TODO.md`
+    * Examples
+        * Rust: `named_registers.rs` (`Interface` on a mock window) and `shared_device.rs` (`Arc<Device>` across threads, locked read-modify-writes and a two-register sequence)
+        * C: `generated_header.c` with `acme_gpio_regs.h`, a generated register header whose field writers follow the access-type rules (single-pulse and write-1-to-clear bits written as 0); run by the C interop test
+        * Safety profile `examples/profiles/zynqmp_gem3.json`, the file the documentation uses; `tests/example_profiles.rs` parses every profile there
+    * Documentation: release binaries and wheels in the installation guide and README; udev rule typo (`" telemetry_block"`) fixed; Python examples use `define(at=...)` and `wait_irq(timeout=...)` (`offset=` / `irq_wait(ms)` noted as equivalents); `write_subregister` masking documented; `docs/developers/04-build-test-release.md` describes local runs, CI and the release steps

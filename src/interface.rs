@@ -290,6 +290,12 @@ impl Interface {
     /// Only this field is masked: in a register that also holds write-1-to-clear bits, pending
     /// ones are written back as `1` and cleared. Use [`Device::update_u32`] with every `w1c` bit
     /// of the register in the mask for such registers.
+    ///
+    /// # Planned change (2.0)
+    ///
+    /// In 2.0 a `value` wider than the field will be refused with `[E_INVALID_ARG]` instead of
+    /// masked, as the Python binding does; masking will need an explicit method. Code that relies
+    /// on the masking should mask the value to the field width itself before calling.
     pub fn write_subregister(
         &mut self,
         reg_name: &str,
@@ -364,6 +370,8 @@ mod tests {
         iface.map().unwrap();
         assert!(iface.is_mapped());
         assert!(iface.device().is_some());
+        // 1.x masks a value wider than the field (0x3 into 1 bit writes 1); 2.0 refuses it
+        // (TODO.md, 2.0), so this assertion becomes an `E_INVALID_ARG` check then.
         iface.write_subregister("ctrl", "enable", 0x3).unwrap();
         assert_eq!(iface.read_register("ctrl").unwrap(), 0x0000_00A1);
         assert_eq!(iface.parse_subregister("ctrl", "mode").unwrap(), 0xA);

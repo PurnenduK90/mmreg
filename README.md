@@ -43,12 +43,14 @@ replacement that refuses accesses likely to hang the bus instead of performing t
   with [`mmreg.h`](bindings/c/include/mmreg.h) and [`mmreg.pc`](bindings/c/mmreg.pc);
   [`bindings/python`](bindings/python) is a compiler-free `ctypes` package over `libmmreg.so`
   supporting context managers and inline register definitions
-  (`d.define("CTRL", offset=0x8, fields={"EN": "0"})`), installed with `pip` (`just python-wheel`
-  builds a wheel that bundles `libmmreg.so`).
+  (`d.define("CTRL", at=0x8, fields={"EN": "0"})`), installed with `pip` from a release wheel that
+  bundles `libmmreg.so` (or `just python-wheel`).
 - **Runnable examples** for Rust ([`examples/`](examples)), C
   ([`bindings/c/examples/`](bindings/c/examples)) and Python
-  ([`bindings/python/examples/`](bindings/python/examples)): a mock-device tour that runs anywhere
-  and a UIO interrupt loop for hardware, all built and run by `just test`.
+  ([`bindings/python/examples/`](bindings/python/examples)): mock-device tours that run anywhere
+  (named registers, threads sharing a device, a generated C register header, block files) and a
+  UIO interrupt loop for hardware, all built and run by `just test`; a safety profile in
+  [`examples/profiles/`](examples/profiles).
 
 ## CLI
 ```sh
@@ -61,13 +63,14 @@ mmreg watch axi_gpio 0x04 --interval 50  # poll and print transitions
 mmreg --unmask irq axi_timer 5000        # wait up to 5 s for a UIO interrupt
 mmreg --format json read axi_gpio 0x04   # hex | dec | bin | json output formats
 mmreg --dec write 0x4000_0000 100        # or: mmreg write 0x4000_0000 0d100
-mmreg --validate zynqmp_gem3.json read 0xFF0E_0000
+mmreg --validate examples/profiles/zynqmp_gem3.json read 0xFF0E_0000
 mmreg --force read 0x4000_0000           # skip blueprint and pre-flight checks
 mmreg --version                          # print version and enabled features
 ```
 Numbers are hexadecimal with or without `0x` (underscores allowed); `0d` or `--dec` selects
 decimal. Addresses outside UIO regions need a `debug` build (`cargo install mmreg --features
-debug`; the prebuilt binaries have it). See [CLI Usage](docs/users/03-cli-usage.md).
+debug`; the [release binaries](https://github.com/PurnenduK90/mmreg/releases) have it). See
+[CLI Usage](docs/users/03-cli-usage.md).
 
 ## Library
 ```rust
@@ -116,8 +119,10 @@ The only dependency is `libc` (safety-profile JSON parsing is built in, behind t
 | `cargo build --release` | ~365 KB |
 | `cargo build --release --no-default-features` (no `--validate`) | ~360 KB |
 
-Prebuilt targets ([`targets.txt`](targets.txt)): `x86_64`, `aarch64`, `armv7` and `riscv64gc`
-Linux, with static musl builds for `aarch64` and `armv7` that run on any rootfs.
+Each [GitHub release](https://github.com/PurnenduK90/mmreg/releases) has the CLI for every target
+in [`targets.txt`](targets.txt) (`x86_64`, `aarch64`, `armv7` and `riscv64gc` Linux, with static
+musl builds for `aarch64` and `armv7` that run on any rootfs) and a Python wheel per glibc target,
+with `SHA256SUMS`.
 
 ## Documentation
 - [User guide](docs/users/README.md): installation, UIO setup, CLI, library & generated-code guide,

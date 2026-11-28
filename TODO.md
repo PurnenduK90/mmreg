@@ -48,6 +48,7 @@ cover, build environments, testing without hardware):
 | **1.2** | C ABI and Python binding (offset access, locks, IRQ, inline `define()`) | UIO helper libraries **for C / Python users** |
 | **1.3** | Python by name: block files, field decoding, access-type safety, `dump` | hand-decoded register dumps |
 | 1.4 | CLI tools: block read, `watch`, `irq`, JSON output | ad-hoc polling scripts |
+| 1.5 | Rust `Interface`: checked subregister writes | — |
 
 **Versioning follows [SemVer](https://semver.org/).** 1.0.0 is the first stable API: everything
 incompatible went in before it was tagged. Minor releases (1.1, 1.2, ...) only add: public enums
@@ -225,6 +226,20 @@ the Python package; the Rust crate, C library and CLI do not change.
   `--interval`).
 - [x] **`irq <uio name> [timeout]` (CLI):** wait for a UIO interrupt from the shell.
 - [x] **Output formats (CLI):** `--format hex|dec|bin|json` (JSON for scripts and agents).
+
+## 1.5 — Rust `Interface` checks
+
+- [ ] **`Interface::write_subregister_checked(reg, sub, value)`:** `[E_INVALID_ARG]` when `value`
+  does not fit the subregister, as the Python binding does since 1.2. `write_subregister` keeps
+  masking the value to the field (tested at `interface.rs`: `0x3` into a 1-bit field writes `1`);
+  changing it would turn calls that succeed today into errors, so that waits for 2.0. Document the
+  checked variant next to the masking note in `docs/users/04-library-usage.md` §5.
+
+## 2.0 — incompatible changes (collected, not scheduled)
+
+- [ ] **`write_subregister` refuses values wider than the field** (`[E_INVALID_ARG]`), matching
+  Python; masking only when asked for explicitly (e.g. `write_subregister_masked`), and
+  `write_subregister_checked` from 1.5 kept as an alias.
 
 ## Later
 

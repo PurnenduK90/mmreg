@@ -18,6 +18,8 @@ repository = "https://github.com/PurnenduK90/mmreg"
 readme = "README.md"
 keywords = ["embedded", "mmio", "registers", "hardware", "memory-mapped"]
 categories = ["embedded", "hardware-support"]
+# The crate is the Rust library and CLI; the C and Python bindings are built from the repository.
+include = ["/src", "/examples", "/tests", "/docs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE.txt", "/changelog.md"]
 
 [features]
 default = ["profile"]

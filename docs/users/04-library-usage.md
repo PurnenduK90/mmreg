@@ -17,9 +17,10 @@ examples, so they stay in step with the API:
 
 | | Mock device (runs anywhere) | UIO interrupt loop (hardware) |
 | :--- | :--- | :--- |
-| Rust | [`examples/mock_quickstart.rs`](../../examples/mock_quickstart.rs): `cargo run --example mock_quickstart` | [`examples/uio_irq.rs`](../../examples/uio_irq.rs): `cargo run --example uio_irq -- <uio name>` |
-| C | [`bindings/c/examples/quickstart.c`](../../bindings/c/examples/quickstart.c) | [`bindings/c/examples/uio_irq.c`](../../bindings/c/examples/uio_irq.c) |
+| Rust | [`mock_quickstart.rs`](../../examples/mock_quickstart.rs) (`Device` tour: widths, read-modify-write, locks, write-1-to-clear); [`named_registers.rs`](../../examples/named_registers.rs) (`Interface`, [§5](#5-interface-register-and-subregister)); [`shared_device.rs`](../../examples/shared_device.rs) (`Arc<Device>` across threads, [§2](#2-concurrency-thread-safety-and-sequence-locks-devlock)). Run with `cargo run --example <name>` | [`examples/uio_irq.rs`](../../examples/uio_irq.rs): `cargo run --example uio_irq -- <uio name>` |
+| C | [`quickstart.c`](../../bindings/c/examples/quickstart.c); production pattern with a generated register header: [`generated_header.c`](../../bindings/c/examples/generated_header.c) + [`acme_gpio_regs.h`](../../bindings/c/examples/acme_gpio_regs.h) ([§4](#4-generated-code-guide-rust-constants--c-headers)) | [`bindings/c/examples/uio_irq.c`](../../bindings/c/examples/uio_irq.c) |
 | Python | [`bindings/python/examples/quickstart.py`](../../bindings/python/examples/quickstart.py); by name from block files: [`by_name.py`](../../bindings/python/examples/by_name.py) | [`bindings/python/examples/uio_irq.py`](../../bindings/python/examples/uio_irq.py) |
+| Safety profile | [`examples/profiles/zynqmp_gem3.json`](../../examples/profiles/zynqmp_gem3.json) (`--validate`, [Safety](05-safety-and-preflight.md#stage-3-safety-profiles---validate-profilejson)) | |
 
 ---
 
@@ -191,6 +192,10 @@ pub const fn field_prep(field_val: u32, mask: u32, shift: u32) -> u32 {
 }
 ```
 
+A complete C version of this pattern, with field writers that follow the rules below, is
+[`acme_gpio_regs.h`](../../bindings/c/examples/acme_gpio_regs.h), used by
+[`generated_header.c`](../../bindings/c/examples/generated_header.c).
+
 ### Access-Type Rules for Code Generators
 
 A bus write always carries the whole register: `write_u32(OFFSET, 1 << 8)` writes `0` to the other
@@ -251,7 +256,7 @@ fn main() -> Result<(), MmregError> {
         ),
     ];
 
-    // 0x1000-byte window at 0xA000_0000
+    // 0x1000-byte window at 0xA000_0000 (runnable mock version: examples/named_registers.rs)
     let mut axi_dev = Interface::new("axi_controller", 0xA000_0000, 0x1000, registers);
 
     // Optional: validate and map once for a batch of accesses.
@@ -274,6 +279,10 @@ fn main() -> Result<(), MmregError> {
     Ok(())
 }
 ```
+
+A value wider than the subregister is masked to it (`write_subregister("ctrl", "mode", 0x1F)`
+writes `0xF`), so it never changes neighbouring fields. The Python binding refuses such a value
+with `[E_INVALID_ARG]` instead.
 
 > [!WARNING]
 > `SubRegister` has no access type: `write_subregister` masks only the field being written, so in a
@@ -439,21 +448,24 @@ with Device.open_uio("axi_gpio") as d:
         d.write_u32(0x14, status)
 
     # Inline register and bitfield definitions for interactive experiments without a block file
-    d.define("CTRL", offset=0x08, fields={"EN": "0", "MODE": "7:4"})
+    d.define("CTRL", at=0x08, fields={"EN": "0", "MODE": "7:4"})  # `offset=` is accepted too
     d.CTRL.EN = True         # 1-bit fields also accept bool
     d.CTRL.MODE = 5          # a value wider than the field raises [E_INVALID_ARG]
     print(f"CTRL = 0x{int(d.CTRL):08X}, MODE = {int(d.CTRL.MODE)}")
 
     # Every field write is a masked read-modify-write; write-1-to-clear bits are written as 0
     # unless they are the field being written
-    d.define("ISR", offset=0x0C, fields={"DONE": "0", "ERR": "1", "MODE": "7:4"}, w1c={"DONE", "ERR"})
+    d.define("ISR", at=0x0C, fields={"DONE": "0", "ERR": "1", "MODE": "7:4"}, w1c={"DONE", "ERR"})
     if d.ISR.DONE == 1:
         d.ISR.DONE = 1       # clears DONE only; MODE is kept and a pending ERR is left alone
 
-    # Wait for an interrupt (None waits without a timeout)
-    if d.irq_wait(500) is not None:
+    # Wait up to 0.5 s for an interrupt (None: no timeout); clear the cause first, then unmask
+    if d.wait_irq(timeout=0.5) is not None:
         d.irq_unmask()
 ```
+
+`d.wait_irq(timeout=seconds)` is the Python form; `d.irq_wait(timeout_ms)` is the same call with
+the C API's integer milliseconds. Both return the cumulative interrupt count, or `None` on timeout.
 
 Hardware is read only when asked for: `int(d.CTRL)`, `d.CTRL.read()`, or `d.CTRL.EN == 1`.
 `repr()` (and so a REPL or debugger showing `d.ISR`) prints the definition without reading the

@@ -18,8 +18,8 @@ names the resource or sysfs path involved, and ends with a `Remediation:` hint.
 | Code | Meaning | Remediation |
 | :--- | :--- | :--- |
 | `E_ZOMBIE_DT_STATUS` | `of_node/status` is not `okay` (e.g. `disabled`). | Enable the node (`status = "okay";`) or apply an overlay. |
-| `E_ZOMBIE_RUNTIME_PM` | `power/runtime_status` is `suspended`, `suspending` or `error`. | `echo on \| sudo tee /sys/bus/platform/devices/<dev>/power/control`, or let its driver keep it active. |
-| `E_ZOMBIE_SUPPLIER_PM` | A `supplier:*` (clock, reset, regulator, power domain) is suspended or in error. | Bring the supplier named in the message up first. |
+| `E_ZOMBIE_RUNTIME_PM` | `power/runtime_status` is `error`, or the device is still not `active` after mmreg opened it (the kernel could not resume it). | Check `dmesg` for resume errors; `echo on \| sudo tee /sys/bus/platform/devices/<dev>/power/control`, or let its driver keep it active. |
+| `E_ZOMBIE_SUPPLIER_PM` | A `supplier:*` (clock, reset, regulator, power domain) is in error, or still suspended after opening through a runtime-PM managed link. | Check `dmesg` for resume errors; bring the supplier named in the message up first. |
 | `E_ZOMBIE_CLOCK_GATED` | A clock of the device is off in hardware (`clk_summary` hardware enable `N`). | Enable the clock through its driver or Device Tree. |
 | `E_ZOMBIE_FPGA_STATE` | The device is on an FPGA fabric and an FPGA manager is not `operating`. | Load the bitstream (e.g. `sudo fpgautil -b design.bit.bin`) and check `/sys/class/fpga_manager/fpga0/state`. |
 
@@ -27,7 +27,7 @@ names the resource or sysfs path involved, and ends with a `Remediation:` hint.
 
 | Code | Meaning | Remediation |
 | :--- | :--- | :--- |
-| `E_VALIDATION_HOOK_FAILED` | A profile check read a value that does not match `expected` under `mask`. | Satisfy the prerequisite named in the message (clock, reset, isolation). |
+| `E_VALIDATION_HOOK_FAILED` | A profile check, or a Python instance file's `checks` entry, read a value that does not match `expected` under `mask`. | Satisfy the prerequisite named in the message (clock, reset, isolation). |
 | `E_VALIDATION_PROFILE_PARSE` | The profile file is unreadable or invalid JSON (unknown key, missing key, no `"checks"`, number too large). | Fix the file; see the format in [Safety & Hardware Pre-Flight](05-safety-and-preflight.md#stage-3-safety-profiles---validate-profilejson). |
 
 ## Backends & UIO
@@ -71,11 +71,19 @@ These codes come from the C ABI (`mmreg_last_error_code()`) and the Python packa
 
 | Code | Meaning | Remediation |
 | :--- | :--- | :--- |
-| `E_INVALID_ARG` | A `NULL` pointer, unknown flag bits, `MMREG_O_MOCK` without `MMREG_O_FORCE`, `MMREG_REGION(n)` on `mmreg_open_addr`, or a mock window over 16 MiB. Python also: a value, offset, mask or timeout that is not an integer in range (`bool` only for 1-bit fields, no `float`), a string with a NUL byte, an invalid register or field name (not an identifier, starts with `_`, or shadows an attribute such as `size`), `fields` / `w1c` of the wrong type, or a closed `Device`. | Fix the argument named in the message. |
+| `E_INVALID_ARG` | A `NULL` pointer, unknown flag bits, `MMREG_O_MOCK` without `MMREG_O_FORCE`, `MMREG_REGION(n)` on `mmreg_open_addr`, or a mock window over 16 MiB. Python also: a value, offset, mask or timeout that is not an integer in range (`bool` only for 1-bit fields, no `float`), a string with a NUL byte, an invalid register or field name (not an identifier, starts with `_`, or shadows an attribute such as `size`), `fields` / `w1c` of the wrong type, a closed `Device`, an enum name the field's enumeration does not have, an array index that is not an integer, or assigning an attribute whose name is also a register or field (`d.size = 1` with a register `SIZE`: write `d["size"] = 1`). | Fix the argument named in the message. |
 | `E_BUFFER_TOO_SMALL` | `mmreg_find_uio`'s buffer cannot hold the `/dev/uioN` path and its NUL. | Pass a larger buffer (the message gives the size needed; 64 bytes is plenty). |
 | `E_INTERNAL_PANIC` | A bug in mmreg panicked inside a C ABI call; the panic was caught at the boundary. | Report it with the message; the handle is still valid but the failed call had no effect or an unknown one. |
 | `E_LIB_LOAD` | Python: `libmmreg` was not found, cannot be loaded (built for another CPU or C library), or has a different major version than the package. The error is also an `OSError`. | Install a wheel that bundles the library, install `libmmreg.so`, or set `MMREG_LIB_PATH`; see [Installation](02-installation.md#python-package). |
 | `E_NOT_COPYABLE` | Python: `copy.copy`, `copy.deepcopy` or `pickle` of a `Device`, which owns its C handle. The error is also a `TypeError`. | Share the `Device` object instead of copying it. |
+| `E_BLOCK_VERSION` | Python: `format` in a block or instance file is not a supported `mmreg-block/1.<minor>` or `mmreg-instances/1.<minor>`. | Upgrade `mmreg` or generate a `1.0` file; see [Block Files](07-block-files.md#versioning). |
+| `E_BLOCK_PARSE` | Python: invalid JSON, unknown property key or value, misaligned register, overlapping registers or fields, out-of-bounds offset or bit range, or invalid enum in a block or instance file. | Fix the file, register and field named in the message (`python -m mmreg check <file.json>`). |
+| `E_BLOCK_NOT_FOUND` | Python: block or instance file cannot be found on the search path (`$MMREG_BLOCKS`, `/etc/mmreg/blocks`, `/usr/share/mmreg/blocks`). The error is also an `OSError`. | Install the `<compatible>.json` block file or set `MMREG_BLOCKS`. |
+| `E_INSTANCE_DUPLICATE` | Python: two instance files define the same instance name. | Remove or rename the duplicate entry named in the message. |
+| `E_WRITE_ONLY` | Python: reading a write-only (`sw: "w"` / `"w1"`) register or field, or attempting a field read-modify-write on a register containing a plain write-only field. | Write the whole register (`d.R = value`) instead of reading or modifying a single field. |
+| `E_RMW_UNSAFE` | Python: attempting a field read-modify-write on a register containing a `wclr` or `wset` field, which any write modifies. | Write the whole register (`d.R = value`). |
+| `E_READ_SIDE_EFFECT` | Python: reading or field-modifying a register with `onread: "rclr"` or `"rset"` without `side_effects=True`. | Pass `side_effects=True` (`d.R.read(side_effects=True)` or `d.R.F.write(v, side_effects=True)`), or write the whole register. |
+| `E_ACCESS_DENIED` | Python: reading or writing a reserved (`sw: "na"`) field or register. | Do not access reserved fields. |
 | `E_UNKNOWN` | Python: a C call failed without setting an error code (should not happen). | Report it. |
 
 In Python every exception the package raises is an `MmregError`. A missing register or field is
@@ -87,12 +95,19 @@ also an `AttributeError`, so `hasattr(d, "CTRL")` and `getattr(d, "CTRL", None)`
 | :--- | :--- |
 | `E_CLI_INVALID_ADDR` / `E_CLI_INVALID_OFFSET` / `E_CLI_INVALID_VAL` | The address (64-bit), byte offset (32-bit), or value (`8`/`16`/`32`/`64`-bit) is not a valid number for its width. |
 | `E_CLI_MISSING_WIDTH` / `E_CLI_INVALID_WIDTH` | `-w` / `--width` was given without a value or with a value other than `8`, `16`, `32`, or `64`. |
-| `E_CLI_MISSING_CMD` | No command (`read` or `write`) given. |
-| `E_CLI_MISSING_ADDR` | `read` or `write` without an address or UIO name. |
+| `E_CLI_MISSING_COUNT` / `E_CLI_INVALID_COUNT` | `-c` / `--count` was given without a value, with a value less than `1`, or not a decimal number (`0x` for hex). |
+| `E_CLI_MISSING_INTERVAL` / `E_CLI_INVALID_INTERVAL` | `-i` / `--interval` was given without a value, with a value less than `1` ms, or not a decimal number (`0x` for hex). |
+| `E_CLI_MISSING_FORMAT` / `E_CLI_INVALID_FORMAT` | `-F` / `--format` was given without a value or with a value other than `hex`, `dec`, `bin`, or `json`. |
+| `E_CLI_MISSING_CMD` | No command (`read`, `write`, `watch`, or `irq`) given. |
+| `E_CLI_MISSING_ADDR` | `read`, `write`, or `watch` without an address or UIO name. |
+| `E_CLI_MISSING_UIO` | `irq` without a UIO device name. |
+| `E_CLI_INVALID_TIMEOUT` | `irq <uio-name> <timeout_ms>` with a `timeout_ms` that is not a valid 64-bit unsigned integer. |
+| `E_CLI_IRQ_TIMEOUT` | `irq <uio-name> <timeout_ms>` timed out before an interrupt arrived (exit status `2`, not `1`). |
 | `E_CLI_MISSING_VAL` | `write` without a value. |
 | `E_CLI_MISSING_PROFILE` | `--validate` without a file. |
 | `E_CLI_UNKNOWN_OPT` | Unrecognized `-` / `--` option. |
-| `E_CLI_UNKNOWN_CMD` | Command other than `read` / `write`. |
+| `E_CLI_OPT_CONFLICT` | An option the command does not use: `--interval` or `--unmask` with `read`, `--unmask` with `watch`, `--count` / `--interval` / `--unmask` with `write`, `--count` / `--interval` with `irq`. |
+| `E_CLI_UNKNOWN_CMD` | Command other than `read`, `write`, `watch`, or `irq`. |
 | `E_CLI_EXTRA_ARGS` | More operands than the command takes. |
 | `E_CLI_NO_PROFILE` | `--validate` on a build without the `profile` feature. |
 

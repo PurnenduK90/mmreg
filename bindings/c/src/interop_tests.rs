@@ -161,6 +161,16 @@ fn test_c_examples_compile_and_quickstart_runs() {
         "examples/quickstart.c failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
+    let Some(generated) = compile_c_example("generated_header") else {
+        return;
+    };
+    let run = std::process::Command::new(&generated.0).output().unwrap();
+    assert!(
+        run.status.success(),
+        "examples/generated_header.c failed: {}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
     // Hardware example: compiled only, so it cannot fall behind the header.
     let _ = compile_c_example("uio_irq");
 }

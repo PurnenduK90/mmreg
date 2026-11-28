@@ -9,8 +9,8 @@ the `mmreg` crate builds only as a Rust library.
 ```text
 src/
 ├── lib.rs         # Public exports; read_register_at / write_register_at
-├── main.rs        # CLI: argument parsing (--width, <uio-name> <offset>, --version), output
-├── device.rs      # Device, DeviceBuilder, uio::find: &self 8–64-bit access, sequence lock, UIO IRQs
+├── main.rs        # CLI: read (--count), write, watch, irq, --width, --format (hex|dec|bin|json), --version
+├── device.rs      # Device, DeviceBuilder, uio::find: &self 8–64-bit access, read_block, sequence lock, UIO IRQs
 ├── interface.rs   # Interface: named registers/subregisters layered on top of Device
 ├── register.rs    # Register and SubRegister (bitfield) definitions
 ├── error.rs       # MmregError: [E_*] codes and remediation messages
@@ -30,10 +30,14 @@ bindings/
 │   ├── mmreg.pc             # pkg-config file
 │   └── examples/            # test_capi.c (self-test, lock interop), quickstart.c, uio_irq.c
 └── python/        # pure-Python ctypes package over libmmreg.so
-    ├── mmreg/__init__.py    # the package (`__version__` is the single version source)
-    ├── pyproject.toml, README.md   # pip packaging; `just python-wheel` bundles libmmreg.so
-    ├── tests/test_mmreg.py
-    └── examples/            # quickstart.py, uio_irq.py
+    ├── mmreg/__init__.py    # Device, inline define(), errors, ctypes (`__version__`: the single version source)
+    ├── mmreg/block.py       # block / instance file loader and validator (no hardware access)
+    ├── mmreg/_access.py     # registers, fields, arrays, groups bound to a Device on access; dump(), watch()
+    ├── mmreg/_resolve.py    # search paths, sysfs lookup, mmreg.open() / mmreg.list(), instance checks
+    ├── mmreg/__main__.py    # `python -m mmreg check`
+    ├── pyproject.toml, README.md   # pip packaging (`just python-wheel` bundles libmmreg.so), ruff rules
+    ├── tests/               # test_mmreg.py (binding), test_block.py (block files)
+    └── examples/            # quickstart.py, by_name.py + blocks/, instances/ (mock), uio_irq.py (hardware)
 
 examples/          # Rust examples: mock_quickstart.rs (runs anywhere), uio_irq.rs (hardware)
 ```
@@ -63,6 +67,7 @@ sequenceDiagram
     Check-->>Dev: Target { Uio | DevMem, owner, warnings }
     Dev->>Mapper: map(base, size, read_only)
     Dev->>Lock: DeviceLock::open(/dev/uioN) (shared by (st_dev, st_ino))
+    Dev->>Check: check_runtime_pm_held(owner), check_clocks_held(owner) (unless force)
     Dev-->>Caller: Ok(Device)
 
     Caller->>Dev: dev.update_u32(offset, mask, val)

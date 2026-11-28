@@ -23,8 +23,8 @@ mmreg; mmreg depends on none of them. Hardware knowledge comes in two ways:
   Nothing is parsed at run time.
 - **Debug and experiments:** the Python package reads **block files**
   ([`mmreg-block/1`](docs/users/07-block-files.md), JSON) for access by name, field decoding and
-  access-type safety. A generator emits them as one more output, an importer converts CMSIS-SVD
-  (later IP-XACT), or a person defines registers inline in Python. The Rust core, C library and
+  access-type safety. A generator emits them as one more output, a person writes them, or
+  defines registers inline in Python. The Rust core, C library and
   CLI never parse them; the CLI works by address.
 
 Footprint stays a feature: mmreg competes with single-file `devmem2`. `libc` is the only mandatory
@@ -46,8 +46,9 @@ cover, build environments, testing without hardware):
 | 1.0.x | fixes only | — |
 | **1.1** | `Device` (UIO by name, shared handle, sequence guard, IRQ), 8–64-bit access, warnings API | `devmem`; UIO helper libraries **for Rust users** |
 | **1.2** | C ABI and Python binding (offset access, locks, IRQ, inline `define()`) | UIO helper libraries **for C / Python users** |
-| 1.3 | Python by name: block files, field decoding, access-type safety, `dump` | hand-decoded register dumps |
-| 1.4 | CLI tools: block read, `watch`, `irq`, JSON output; SVD importer (Python) | ad-hoc polling scripts |
+| **1.3** | Python by name: block files, field decoding, access-type safety, `dump` | hand-decoded register dumps |
+| 1.4 | CLI tools: block read, `watch`, `irq`, JSON output | ad-hoc polling scripts |
+| 1.5 | Rust `Interface`: checked subregister writes | — |
 
 **Versioning follows [SemVer](https://semver.org/).** 1.0.0 is the first stable API: everything
 incompatible went in before it was tagged. Minor releases (1.1, 1.2, ...) only add: public enums
@@ -200,41 +201,53 @@ profile checks read registers by physical address too, so outside UIO regions th
 
 ## 1.3 — Python by name (block files, debug and experiments)
 
-Specification: [docs/users/07-block-files.md](docs/users/07-block-files.md) (draft; freeze when
-this version ships). Everything here is in the Python package; the Rust crate, C library and CLI
-do not change.
+Specification: [docs/users/07-block-files.md](docs/users/07-block-files.md). Everything here is in
+the Python package; the Rust crate, C library and CLI do not change.
 
-- [ ] **Loader and validation:** JSON with the standard library; strict keys with the `x-` escape,
+- [x] **Loader and validation:** JSON with the standard library; strict keys with the `x-` escape,
   version check, overlap / alignment / bounds / enum checks, `dim` expansion, case-insensitive
   unique names. Every error names the file, register and field.
-- [ ] **Name resolution:** instance files, then UIO name → `of_node/compatible` → block file, with
+- [x] **Name resolution:** instance files, then UIO name → `of_node/compatible` → block file, with
   the search paths of the spec. `mmreg.list()` shows the instances found and whether their device
   is present.
-- [ ] **Access by name:** `d.CTRL`, `d.CTRL.ENABLE = 1`, enum names, arrays (`d.DATA[3]`),
+- [x] **Access by name:** `d.CTRL`, `d.CTRL.ENABLE = 1`, enum names, arrays (`d.DATA[3]`),
   `d.dump(diff_reset=True)`; registers print decoded.
-- [ ] **Access-type rules** from the spec (write only what was asked, no read side effects without
+- [x] **Access-type rules** from the spec (write only what was asked, no read side effects without
   `side_effects=True`, refused accesses).
-- [ ] **Wide registers** (`regwidth` > `accesswidth`): word order from the spec, under one lock.
-- [ ] **Instance checks** run like a safety profile before first access.
-- [ ] **`python -m mmreg check <file>`** for generators' CI (validate, no hardware access).
+- [x] **Wide registers** (`regwidth` > `accesswidth`): word order from the spec, under one lock.
+- [x] **Instance checks** run like a safety profile before first access.
+- [x] **`python -m mmreg check <file>`** for generators' CI (validate, no hardware access).
 
 ## 1.4 — CLI and Python tools
 
-- [ ] **Block read (CLI):** `read <addr | uio name + offset> --count N` (hexdump-style, one lock per
+- [x] **Block read (CLI):** `read <addr | uio name + offset> --count N` (hexdump-style, one lock per
   page).
-- [ ] **`watch` (CLI by address / offset, Python by name):** poll and print changes (rate-limited,
+- [x] **`watch` (CLI by address / offset, Python by name):** poll and print changes (rate-limited,
   `--interval`).
-- [ ] **`irq <uio name> [timeout]` (CLI):** wait for a UIO interrupt from the shell.
-- [ ] **Output formats (CLI):** `--format hex|dec|bin|json` (JSON for scripts and agents).
-- [ ] **Importer (Python):** CMSIS-SVD → block files (`python -m mmreg import-svd`).
+- [x] **`irq <uio name> [timeout]` (CLI):** wait for a UIO interrupt from the shell.
+- [x] **Output formats (CLI):** `--format hex|dec|bin|json` (JSON for scripts and agents).
+
+## 1.5 — Rust `Interface` checks
+
+- [ ] **`Interface::write_subregister_checked(reg, sub, value)`:** `[E_INVALID_ARG]` when `value`
+  does not fit the subregister, as the Python binding does since 1.2. `write_subregister` keeps
+  masking the value to the field (tested at `interface.rs`: `0x3` into a 1-bit field writes `1`);
+  changing it would turn calls that succeed today into errors, so that waits for 2.0. Document the
+  checked variant next to the masking note in `docs/users/04-library-usage.md` §5.
+
+## 2.0 — incompatible changes (collected, not scheduled)
+
+- [ ] **`write_subregister` refuses values wider than the field** (`[E_INVALID_ARG]`), matching
+  Python; masking only when asked for explicitly (e.g. `write_subregister_masked`), and
+  `write_subregister_checked` from 1.5 kept as an alias.
 
 ## Later
 
-- [ ] IP-XACT importer (Python).
 - [ ] MCP tool surface over the Python API (read/write/dump by name, with the same side-effect
   rules), for agents debugging hardware.
-- [ ] `mips*` / `powerpc-*-gnuspe` builds: no prebuilt Rust standard library, so only via nightly
-  `-Zbuild-std`; add if a user needs one.
+- [ ] On request only: CMSIS-SVD importer (Python, `python -m mmreg import-svd`) for a SoC whose
+  vendor ships SVD files; its access keys map one-to-one onto block files
+  ([Access Behaviour](docs/users/07-block-files.md#access-behaviour)).
 
 ---
 

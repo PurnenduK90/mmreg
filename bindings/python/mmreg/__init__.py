@@ -2,32 +2,45 @@
 mmreg — Safe, concurrent 8/16/32/64-bit memory-mapped IO (UIO and /dev/mem) register access.
 
 Pure-Python `ctypes` binding over `libmmreg` (the C ABI in `bindings/c`, `cargo build -p mmreg-capi`).
+Access by name from block files: `mmreg.open(...)` and `mmreg.list()` (not exported by
+`from mmreg import *`, which would shadow the built-in `open` and `list`).
 """
 
 from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import math
 import os
 import sys
 from collections.abc import Mapping
 from pathlib import Path
 import operator
-from typing import Dict, Iterable, List, NoReturn, Optional, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, NoReturn, Optional, Set, Tuple, Union
 
 __all__ = [
+    "Block",
+    "BlockField",
+    "BlockRegister",
+    "BlockRegisterArray",
+    "BlockRegisterGroup",
+    "BlockRegisterGroupArray",
     "Device",
+    "EnumValue",
     "InlineField",
     "InlineRegister",
+    "InstanceInfo",
+    "InstanceList",
     "LockGuard",
     "MmregError",
     "MMREG_O_FORCE",
     "MMREG_O_MOCK",
     "MMREG_O_RDONLY",
+    "check",
     "find_uio",
 ]
 
-__version__ = "1.2.2"
+__version__ = "1.4.1"
 
 MMREG_O_RDONLY: int = 1 << 0
 MMREG_O_FORCE: int = 1 << 1
@@ -310,8 +323,7 @@ def _parse_bit_spec(spec: Union[str, int, Tuple[int, int]]) -> Tuple[int, int]:
     except (TypeError, ValueError) as exc:
         raise MmregError(
             "E_SUBREG_RANGE",
-            f"[E_SUBREG_RANGE] Invalid field bit specification {spec!r} "
-            '(expected "7:4", "[7:4]", "0", 0 or (7, 4)).',
+            f'[E_SUBREG_RANGE] Invalid field bit specification {spec!r} (expected "7:4", "[7:4]", "0", 0 or (7, 4)).',
         ) from exc
 
     if lsb < 0 or msb > 31 or msb < lsb:
@@ -322,12 +334,112 @@ def _parse_bit_spec(spec: Union[str, int, Tuple[int, int]]) -> Tuple[int, int]:
     return msb, lsb
 
 
-class InlineField:
-    """Bitfield `[msb:lsb]` of an inline-defined 32-bit register.
+class _HardwareValue:
+    """Value protocol of registers and fields: `int()`, `operator.index()`, `format()` and `==` read
+    the hardware through `read()`.
 
-    Reading hardware is always explicit (`int(field)`, `field.read()`, or comparing with `==`);
-    `repr()` never touches the register, so REPLs and debuggers cannot clear read-to-clear bits.
+    Reading hardware is always explicit; `repr()` never touches it, so REPLs and debuggers cannot
+    clear read-to-clear bits. Defining `__eq__` makes instances unhashable; that is intended, as
+    equality reads hardware.
     """
+
+    __slots__ = ()
+
+    def __int__(self) -> int:
+        return int(self.read())  # type: ignore[attr-defined]
+
+    def __index__(self) -> int:
+        return int(self.read())  # type: ignore[attr-defined]
+
+    def __format__(self, format_spec: str) -> str:
+        if not format_spec:
+            return str(self)
+        value = self.read()  # type: ignore[attr-defined]
+        return format(str(value), format_spec) if format_spec.endswith("s") else format(int(value), format_spec)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _HardwareValue):
+            return int(self) == int(other)
+        if isinstance(other, (int, str)):
+            return bool(self.read() == other)  # type: ignore[attr-defined]
+        return NotImplemented
+
+    def __ne__(self, other: object) -> bool:
+        equal = self.__eq__(other)
+        return equal if equal is NotImplemented else not equal
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def watch(
+        self,
+        *,
+        interval: float = 0.1,
+        count: Optional[int] = None,
+        side_effects: bool = False,
+        file: Any = None,
+    ) -> None:
+        """Polls this register or field every `interval` seconds (at least 1 ms), `count` times or
+        until Ctrl-C, printing its value and then each change (`Device.watch` for several)."""
+        watch_targets(
+            self._device,  # type: ignore[attr-defined]
+            (self,),
+            interval=interval,
+            count=count,
+            side_effects=side_effects,
+            file=file,
+        )
+
+    def _location(self) -> Tuple[int, int, int]:
+        """The bits this object accesses: `(device, offset, mask)`; whole registers have mask -1."""
+        return (id(self._device), self.offset, getattr(self, "mask", -1))  # type: ignore[attr-defined]
+
+
+def _assign(target: Any, value: object) -> None:
+    """`owner.NAME = value` (or `owner["NAME"] = value`) for register or field `target`.
+
+    A register or field object as `value` is read and its value written, except `target` itself
+    (`d.CTRL = d.CTRL`), which is a no-op instead of a write-back that could clear pending bits.
+    Register arrays and groups cannot be assigned.
+    """
+    if not hasattr(target, "write"):
+        raise MmregError(
+            "E_INVALID_ARG",
+            f"[E_INVALID_ARG] Cannot assign directly to register array or group '{target.name}'.",
+        )
+    if isinstance(value, _HardwareValue) and value._location() == target._location():
+        return
+    target.write(value)
+
+
+def _is_api_attr(obj: object, key: str) -> bool:
+    """Whether `key` is an attribute or method of `obj` (`name`, `read`, `size`, ...), not a register or field."""
+    return key.startswith("_") or hasattr(type(obj), key) or key in getattr(obj, "__dict__", ())
+
+
+def _api_attr_error(obj: object, key: str, shadowed: Optional[str]) -> MmregError:
+    hint = f"; to write the register or field '{shadowed}', use [{shadowed!r}]" if shadowed else ""
+    return MmregError(
+        "E_INVALID_ARG",
+        f"[E_INVALID_ARG] '{key}' is a read-only attribute of {type(obj).__name__}{hint}.",
+    )
+
+
+def _set_named(owner: Any, key: str, value: object) -> None:
+    """`owner.key = value` on a register (fields) or device (registers), via `owner._find(key)`.
+
+    Lookups are case-insensitive, so `reg.name = 1` would otherwise write a field called `NAME`
+    while `reg.name` reads the register's name: attributes are refused, `reg["NAME"]` is not.
+    """
+    found = owner._find(key)
+    if _is_api_attr(owner, key):
+        raise _api_attr_error(owner, key, None if found is None else found.name)
+    if found is None:
+        raise owner._not_found(key)
+    _assign(found, value)
+
+
+class InlineField(_HardwareValue):
+    """Bitfield `[msb:lsb]` of an inline-defined 32-bit register."""
 
     def __init__(
         self,
@@ -368,26 +480,12 @@ class InlineField:
         )
         return self._device.update_u32(self.offset, self.mask | self._other_w1c_mask, shifted)
 
-    def __int__(self) -> int:
-        return self.read()
-
-    def __index__(self) -> int:
-        return self.read()
-
-    def __eq__(self, other: object) -> bool:
-        if isinstance(other, (int, InlineField)):
-            return int(self) == int(other)
-        return NotImplemented
-
-    # Defining `__eq__` makes instances unhashable; that is intended, as equality reads hardware.
-    __hash__ = None  # type: ignore[assignment]
-
     def __repr__(self) -> str:
         access = " w1c" if self.w1c else ""
         return f"<InlineField {self.reg_name}.{self.name}[{self.msb}:{self.lsb}]{access} @ +0x{self.offset:X}>"
 
 
-class InlineRegister:
+class InlineRegister(_HardwareValue):
     """Inline-defined 32-bit register on a `Device` (`dev.define("CTRL", offset=0x8, fields={"EN": "0"})`)."""
 
     def __init__(
@@ -401,6 +499,7 @@ class InlineRegister:
         object.__setattr__(self, "_device", device)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "offset", int(offset))
+        object.__setattr__(self, "at", int(offset))
         if fields is None:
             fields = {}
         if not isinstance(fields, Mapping):
@@ -415,11 +514,19 @@ class InlineRegister:
                 "E_SUBREG_NOT_FOUND",
                 f"[E_SUBREG_NOT_FOUND] w1c field(s) {unknown} not defined in register '{name}'.",
             )
+        # Keyed by upper-case name: lookups are case-insensitive.
         parsed_fields: Dict[str, InlineField] = {}
         used_mask = 0
         w1c_mask = 0
         for field_name, spec in fields.items():
             _check_attr_name(field_name, InlineRegister, f"Field name in register '{name}'")
+            up_name = field_name.upper()
+            if up_name in parsed_fields:
+                raise MmregError(
+                    "E_INVALID_ARG",
+                    f"[E_INVALID_ARG] Field names '{parsed_fields[up_name].name}' and '{field_name}' "
+                    f"in register '{name}' differ only by case.",
+                )
             msb, lsb = _parse_bit_spec(spec)
             field = InlineField(device, name, int(offset), field_name, msb, lsb, w1c=field_name in w1c_names)
             if field.mask & used_mask:
@@ -430,7 +537,7 @@ class InlineRegister:
             used_mask |= field.mask
             if field.w1c:
                 w1c_mask |= field.mask
-            parsed_fields[field_name] = field
+            parsed_fields[up_name] = field
         for field in parsed_fields.values():
             field._other_w1c_mask = w1c_mask & ~field.mask
         object.__setattr__(self, "_fields", parsed_fields)
@@ -443,42 +550,44 @@ class InlineRegister:
         """Writes `value` to the 32-bit register in hardware."""
         self._device.write_u32(self.offset, value)
 
-    def _field(self, key: str) -> InlineField:
+    def _find(self, key: str) -> Optional[InlineField]:
+        fields: Optional[Dict[str, InlineField]] = self.__dict__.get("_fields")
+        return fields.get(key.upper()) if fields is not None and isinstance(key, str) else None
+
+    def _not_found(self, key: str) -> _MmregAttributeError:
         fields: Optional[Dict[str, InlineField]] = self.__dict__.get("_fields")
         if fields is None:
-            raise _no_attr(self, key)
-        if key in fields:
-            return fields[key]
-        avail = ", ".join(sorted(fields.keys()))
-        raise _MmregAttributeError(
+            return _no_attr(self, key)
+        avail = ", ".join(sorted(f.name for f in fields.values()))
+        return _MmregAttributeError(
             "E_SUBREG_NOT_FOUND",
             f"[E_SUBREG_NOT_FOUND] Field '{key}' not found in register '{self.name}'. Available: [{avail}]",
         )
+
+    def _field(self, key: str) -> InlineField:
+        found = self._find(key)
+        if found is None:
+            raise self._not_found(key)
+        return found
 
     def __getattr__(self, item: str) -> InlineField:
         _reject_private_attr(self, item)
         return self._field(item)
 
-    def __setattr__(self, key: str, value: int) -> None:
-        self._field(key).write(value)
+    def __setattr__(self, key: str, value: object) -> None:
+        _set_named(self, key, value)
 
-    def __int__(self) -> int:
-        return self.read()
+    def __getitem__(self, key: str) -> InlineField:
+        return self._field(key)
 
-    def __index__(self) -> int:
-        return self.read()
-
-    def __eq__(self, other: object) -> bool:
-        if isinstance(other, (int, InlineRegister)):
-            return int(self) == int(other)
-        return NotImplemented
-
-    # Defining `__eq__` makes instances unhashable; that is intended, as equality reads hardware.
-    __hash__ = None  # type: ignore[assignment]
+    def __setitem__(self, key: str, value: object) -> None:
+        _assign(self._field(key), value)
 
     def __repr__(self) -> str:
         fields: Dict[str, InlineField] = self._fields
-        return f"<InlineRegister {self.name} @ +0x{self.offset:X} fields=[{', '.join(fields)}]>"
+        return (
+            f"<InlineRegister {self.name} @ +0x{self.offset:X} fields=[{', '.join(f.name for f in fields.values())}]>"
+        )
 
 
 class LockGuard:
@@ -507,7 +616,9 @@ class Device:
     def __init__(self, handle: int, lib: ctypes.CDLL) -> None:
         object.__setattr__(self, "_handle", handle)
         object.__setattr__(self, "_lib", lib)
+        # Registers by upper-case name (lookups are case-insensitive): inline ones and a block's.
         object.__setattr__(self, "_registers", {})
+        object.__setattr__(self, "_block", None)
 
     @classmethod
     def open_uio(
@@ -593,7 +704,7 @@ class Device:
         raise _MmregTypeError(
             "E_NOT_COPYABLE",
             f"[E_NOT_COPYABLE] '{type(self).__name__}' owns an open device handle and cannot be copied or pickled; "
-            "share the same object instead."
+            "share the same object instead.",
         )
 
     def __enter__(self) -> Device:
@@ -723,6 +834,11 @@ class Device:
         if lib.mmreg_irq_unmask(handle) != 0:
             _raise_last_error(lib)
 
+    @property
+    def block(self) -> Optional[Block]:
+        """The `Block` attached to this device, or `None` if opened without a block file."""
+        return self.__dict__.get("_block")
+
     def irq_wait(self, timeout_ms: Optional[int]) -> Optional[int]:
         """Waits up to `timeout_ms` ms (`None`: no timeout) for a UIO interrupt.
 
@@ -740,24 +856,83 @@ class Device:
         _raise_last_error(lib)
         return None
 
+    def wait_irq(self, timeout: Optional[float] = None) -> Optional[int]:
+        """Waits up to `timeout` seconds (`None`: no timeout) for a UIO interrupt."""
+        if timeout is None:
+            return self.irq_wait(None)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise MmregError(
+                "E_INVALID_ARG",
+                f"[E_INVALID_ARG] Timeout {timeout!r} must be a non-negative number of seconds or None.",
+            )
+        if math.isnan(timeout) or math.isinf(timeout) or timeout < 0:
+            raise MmregError(
+                "E_INVALID_ARG",
+                f"[E_INVALID_ARG] Timeout {timeout!r} must be a finite non-negative number of seconds.",
+            )
+        return self.irq_wait(int(math.ceil(timeout * 1000.0)))
+
+    def dump(self, *, diff_reset: bool = False, side_effects: bool = False) -> str:
+        """Returns a formatted multi-line dump of the block's registers, then the inline ones.
+
+        Registers with read side effects (`onread: "rclr"` or `"rset"`) are skipped and noted
+        unless `side_effects=True` is passed. When `diff_reset=True`, block registers whose value
+        equals their reset value are left out.
+        """
+        return format_device_dump(self, diff_reset=diff_reset, side_effects=side_effects)
+
+    def watch(
+        self,
+        *targets: Any,
+        interval: float = 0.1,
+        count: Optional[int] = None,
+        only_volatile: bool = False,
+        side_effects: bool = False,
+        file: Any = None,
+    ) -> None:
+        """Polls `targets` (register or field names such as `"IRQ_STATUS.CHANGE"` or
+        `"DEBOUNCE[2].CYCLES"`, or objects) every `interval` seconds (at least 1 ms), `count` times or
+        until Ctrl-C, printing each value and then each change (`old -> new`) to `file` (stdout).
+
+        Without `targets`: every readable register (`only_volatile=True`: those with a field
+        hardware changes); `rclr` / `rset` registers only with `side_effects=True`.
+        """
+        watch_targets(
+            self,
+            targets,
+            interval=interval,
+            count=count,
+            only_volatile=only_volatile,
+            side_effects=side_effects,
+            file=file,
+        )
+
     def define(
         self,
         name: str,
         *,
-        offset: int,
+        offset: Optional[int] = None,
+        at: Optional[int] = None,
         fields: Optional[Dict[str, Union[str, int, Tuple[int, int]]]] = None,
         w1c: Iterable[str] = (),
     ) -> InlineRegister:
-        """Defines an inline 32-bit register on this device.
+        """Defines an inline 32-bit register on this device (`offset=` or `at=`).
 
-        `d.define("ISR", offset=0xC, fields={"DONE": "0", "ERR": "1", "MODE": "7:4"}, w1c={"DONE", "ERR"})`
+        `d.define("ISR", at=0xC, fields={"DONE": "0", "ERR": "1", "MODE": "7:4"}, w1c={"DONE", "ERR"})`
         marks `DONE` and `ERR` write-1-to-clear. Every field write is a masked read-modify-write
         that keeps the other fields and writes `0` to the other `w1c` bits: `d.ISR.DONE = 1` clears
         only `DONE` and keeps `MODE`. List write-1-to-pulse (self-clearing) bits in `w1c` too.
         """
         self._require_handle()
         _check_attr_name(name, Device, "Register name")
-        checked_offset = _check_uint(offset, 32, "Offset")
+        if (offset is None) == (at is None):
+            raise MmregError(
+                "E_INVALID_ARG",
+                f"[E_INVALID_ARG] Specify exactly one of `offset=` or `at=` for register '{name}'.",
+            )
+        raw_offset = offset if offset is not None else at
+        assert raw_offset is not None
+        checked_offset = _check_uint(raw_offset, 32, "Offset")
         base_addr = self.base_address
         region_size = self.size
         if checked_offset % 4 != 0 or (base_addr + checked_offset) % 4 != 0:
@@ -768,27 +943,49 @@ class Device:
         if checked_offset + 4 > region_size:
             raise MmregError(
                 "E_OUT_OF_BOUNDS",
-                f"[E_OUT_OF_BOUNDS] Register '{name}' at offset 0x{checked_offset:X} (4 bytes) exceeds window size 0x{region_size:X}.",
+                f"[E_OUT_OF_BOUNDS] Register '{name}' at offset 0x{checked_offset:X} (4 bytes) "
+                f"exceeds window size 0x{region_size:X}.",
+            )
+        regs: Dict[str, Any] = self._registers
+        existing = regs.get(name.upper())
+        if existing is not None and existing.name != name:
+            raise MmregError(
+                "E_INVALID_ARG",
+                f"[E_INVALID_ARG] Register name '{name}' conflicts case-insensitively with '{existing.name}'.",
             )
         reg = InlineRegister(self, name, checked_offset, fields, w1c)
-        self._registers[name] = reg
+        regs[name.upper()] = reg
         return reg
 
-    def __getattr__(self, item: str) -> InlineRegister:
+    def _find(self, key: str) -> Any:
+        regs: Optional[Dict[str, Any]] = self.__dict__.get("_registers")
+        return regs.get(key.upper()) if regs is not None and isinstance(key, str) else None
+
+    def _not_found(self, key: str) -> _MmregAttributeError:
+        return _no_attr(self, key)
+
+    def __getattr__(self, item: str) -> Any:
         _reject_private_attr(self, item)
-        regs: Optional[Dict[str, InlineRegister]] = self.__dict__.get("_registers")
-        if regs is not None and item in regs:
-            return regs[item]
-        raise _no_attr(self, item)
+        found = self._find(item)
+        if found is None:
+            raise _no_attr(self, item)
+        return found
 
     def __setattr__(self, key: str, value: object) -> None:
-        regs: Optional[Dict[str, InlineRegister]] = self.__dict__.get("_registers")
-        if regs is not None and key in regs:
-            if isinstance(value, InlineRegister):
-                return
-            regs[key].write(value)  # type: ignore[arg-type]
+        if key.startswith("_") or self._find(key) is None:
+            # Internal state, or an attribute of the caller's (e.g. `mock.patch.object`).
+            object.__setattr__(self, key, value)
             return
-        object.__setattr__(self, key, value)
+        _set_named(self, key, value)
+
+    def __getitem__(self, key: str) -> Any:
+        found = self._find(key)
+        if found is None:
+            raise _no_attr(self, key)
+        return found
+
+    def __setitem__(self, key: str, value: object) -> None:
+        _assign(self[key], value)
 
 
 def _no_attr(obj: object, item: str) -> _MmregAttributeError:
@@ -844,3 +1041,20 @@ def _build_flags(*, region: int, read_only: bool, force: bool, mock: bool) -> in
     if mock:
         flags |= MMREG_O_MOCK
     return flags
+
+
+# The block-file layer imports the names above, so it is imported last.
+from ._access import (  # noqa: E402
+    BlockField,
+    BlockRegister,
+    BlockRegisterArray,
+    BlockRegisterGroup,
+    BlockRegisterGroupArray,
+    format_device_dump,
+    watch_targets,
+)
+from ._resolve import InstanceInfo, InstanceList  # noqa: E402
+from ._resolve import list_instances as list  # noqa: E402, F401  (mmreg.list, not in __all__)
+from ._resolve import open_device as open  # noqa: E402, F401  (mmreg.open, not in __all__)
+from .block import Block, EnumValue  # noqa: E402
+from .block import check_file as check  # noqa: E402

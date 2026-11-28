@@ -5,26 +5,49 @@
   `rust-version` and flags newer APIs; the CI `msrv` job builds and tests on 1.75 with the
   committed `Cargo.lock`. Policy and the features to avoid:
   [Roadmap Reference → Rust version](05-roadmap-reference.md#rust-version).
-- [`just`](https://github.com/casey/just) for the tasks below; `cargo-llvm-cov` for coverage;
-  [`cross`](https://github.com/cross-rs/cross) and Docker for cross builds; on Linux a C compiler
-  (`cc`) and Python 3 with `pip` and `venv` for the C, Python and wheel tests.
+- [`just`](https://github.com/casey/just) (`cargo install just`), Rust via `rustup`, and on Linux
+  a C compiler (`cc`) and Python 3 with `venv` (Debian/Ubuntu: `python3-venv`). Everything else
+  is installed by **`just setup`**: the `rustfmt`, `clippy` and `llvm-tools-preview` components,
+  `cargo-llvm-cov`, and the pinned [`ruff`](https://docs.astral.sh/ruff/) in a virtual
+  environment under `target/tools/` (no system Python package is changed). Optional:
+  [`uv`](https://docs.astral.sh/uv/) for `just test-python-oldest`, Docker for `just build-targets`
+  / `just dist` (`just setup-cross` installs `cross`).
+
+## Local Runs and CI Are the Same Commands
+
+The workflows contain no build logic: each GitHub Actions job installs `just` (and, for speed, the
+prebuilt `cargo-llvm-cov` / `cross`), runs `just setup` where needed, and then **one `just`
+recipe**, named in the job title. Tool versions (`ruff_version`, `msrv`) are pinned once, at the
+top of the `justfile`. So:
+
+- a failing job reproduces locally with the command in its last step (`just lint`, `just test
+  coverage doc package-check python-wheel-test`, `just msrv`, `just test-python-oldest`,
+  `just build-targets`);
+- `just` (= `just ci`) before pushing runs what the `lint` and `test` jobs run;
+- a change to a check is made in the `justfile`, and both CI and local runs pick it up.
 
 ## Tasks (`justfile`)
 
 | Command | Runs |
 | :--- | :--- |
-| `just` / `just ci` | `fmt-check`, `clippy`, `test`, `coverage`, `doc`, `package-check`, `python-wheel-test` |
+| `just` / `just ci` | `setup`, `lint`, `test`, `coverage`, `doc`, `package-check`, `python-wheel-test` |
 | `just ci-all` | `ci` plus `build-targets` |
-| `just lint` | `fmt-check` + `clippy` |
+| `just setup` | installs the missing tools listed under Requirements (safe to repeat) |
+| `just msrv` | `cargo +1.75 test --locked` for both feature sets of `mmreg` and `mmreg-capi` (installs the 1.75 toolchain) |
+| `just test-python-oldest` | `test-python` on Python 3.8 (installed with `uv`), the oldest `requires-python` allows |
+| `just lint` | `fmt-check` + `clippy` + `lint-python` |
+| `just lint-python` | `ruff check` and `ruff format --check` of `bindings/python` (rules in its `pyproject.toml`) |
 | `just clippy` | clippy with `-D warnings`: `--no-default-features`, default, `--all-features` |
 | `just test` | unit and doc tests for the same three feature sets and `mmreg-capi` (C interop tests, which compile every `bindings/c/examples/*.c` and run `quickstart.c`), then `test-python` and `examples` |
-| `just test-python` | the Python binding's unit tests against `target/debug/libmmreg.so` |
-| `just examples` | runs the mock-device examples (Rust, Python); the `uio_irq` hardware examples are only compiled |
+| `just test-python [python]` | the Python binding's unit tests against `target/debug/libmmreg.so`, with warnings as errors, on `python3` or the interpreter given |
+| `just examples` | runs the mock-device examples (Rust, Python) and `python -m mmreg check` on the example block and instance files; the `uio_irq` hardware examples are only compiled |
 | `just python-wheel [triple]` | wheel bundling a release `libmmreg.so` in `target/wheels/`, for the host or a glibc `cross` target |
-| `just python-wheel-test` | installs the host wheel into a fresh venv and runs the Python tests and quickstart against it |
+| `just python-wheel-test` | installs the host wheel into a fresh venv and runs the Python tests and the mock examples against it |
 | `just coverage` | `cargo llvm-cov`, failing under 80% line coverage |
 | `just doc` | `cargo doc` with warnings denied |
 | `just build-targets` | `cross build --release --features debug` for every triple in `targets.txt` |
+| `just release-check <tag>` | the tag (`v1.4.1`) equals the version in `Cargo.toml`, `bindings/c/Cargo.toml`, `mmreg.pc`, `mmreg.h` and the Python `__version__`, and `changelog.md` has its entry |
+| `just dist` | release assets in `target/dist/`: one `mmreg-<version>-<target>.tar.gz` per target (CLI, README, licence, changelog), a wheel per glibc target, `SHA256SUMS` |
 
 Tests run on Linux, Windows and macOS: hardware and sysfs are replaced by temporary directory trees
 and a mock mapper. On Windows only the non-Unix stubs of `mmio.rs` compile, so run clippy and tests
@@ -71,11 +94,23 @@ host toolchain and the build fails. Left out for that reason: `riscv64gc-unknown
 (`mips*`, `powerpc-*-gnuspe`) need nightly `-Zbuild-std` and are not supported builds.
 
 ## CI/CD (`.github/workflows/`)
-- **[`ci.yml`](../../.github/workflows/ci.yml)** (push / PR to `main`): `lint` (`just lint`),
-  `test` (`just test coverage doc python-wheel-test`), `msrv` (`cargo test --locked` on 1.75, both
-  feature sets of `mmreg` and of `mmreg-capi`), then
+- **[`ci.yml`](../../.github/workflows/ci.yml)** (push to `main` or `dev`, PR to `main`, and called
+  by the release workflow): `lint` (`just lint`), `test` (`just test coverage doc package-check
+  python-wheel-test`), `msrv` (`just msrv`), `python-oldest` (`just test-python-oldest`), then
   `build` (`just build-targets`).
-- **[`publish.yml`](../../.github/workflows/publish.yml)**: on a `v*.*.*` tag, `cargo publish`
-  with the `CARGO_TOKEN` secret.
+- **[`publish.yml`](../../.github/workflows/publish.yml)** (Release, on a `v*.*.*` tag): the whole
+  of `ci.yml`, then `just release-check <tag>`, `just dist`, `cargo publish --locked` (secret
+  `CARGO_TOKEN`), and a GitHub release with the `target/dist/` assets. crates.io goes before the
+  GitHub release because it cannot be undone: when it fails, nothing has been published.
+
+## Releasing
+1. Set the version everywhere `just release-check` looks (`Cargo.toml`, `bindings/c/Cargo.toml`,
+   `bindings/c/mmreg.pc`, the `MMREG_VERSION_*` macros in `mmreg.h`, `__version__` in
+   `bindings/python/mmreg/__init__.py`) and add the `changelog.md` entry.
+2. `just ci` (and `just release-check v<version>`) locally; merge `dev` into `main` through a pull
+   request so CI runs on Linux.
+3. Tag the merge commit on `main` and push **only that tag**: `git tag v<version> && git push
+   origin v<version>`. Every pushed `v*.*.*` tag starts a release, so never push tags in bulk
+   (`git push --tags`).
 
 `Cargo.lock` is committed so binary and Yocto builds are reproducible.

@@ -1,14 +1,54 @@
 # Task runner for mmreg (local and CI). `just` runs the full CI pipeline.
+#
+# CI calls these recipes and nothing else: every GitHub Actions job runs `just setup` and then the
+# recipe named in its last step, so a failing job reproduces locally with the same command.
 
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
+# Tool versions, pinned here only (CI reads them from this file through the recipes)
+ruff_version := "0.17.3"
+msrv := "1.75"
+
 default: ci
 
-# Everything CI runs except cross builds
-ci: fmt-check clippy test coverage doc package-check python-wheel-test
+# Everything CI runs except the MSRV, oldest-Python and cross builds
+ci: setup lint test coverage doc package-check python-wheel-test
 
 # CI plus release builds of every target in targets.txt (needs Docker + cross)
 ci-all: ci build-targets
+
+# Installs the tools the recipes need that are missing: Rust components, cargo-llvm-cov and the
+# pinned ruff (in a virtual environment under target/tools, so no system Python is changed)
+[unix]
+setup: _ruff
+    rustup component add rustfmt clippy llvm-tools-preview
+    command -v cargo-llvm-cov >/dev/null || cargo install cargo-llvm-cov --locked
+
+[windows]
+setup: _ruff
+    rustup component add rustfmt clippy llvm-tools-preview
+    if (-not (Get-Command cargo-llvm-cov -ErrorAction SilentlyContinue)) { cargo install cargo-llvm-cov --locked; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+
+# `cross` for `build-targets` and `dist` (also needs Docker)
+[unix]
+setup-cross:
+    command -v cross >/dev/null || cargo install cross --git https://github.com/cross-rs/cross
+
+# ruff {{ruff_version}} in target/tools/ruff, (re)created when missing or another version
+[unix]
+_ruff:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    venv=target/tools/ruff
+    if [ "$("$venv/bin/ruff" --version 2>/dev/null || true)" != "ruff {{ruff_version}}" ]; then
+        rm -rf "$venv"
+        python3 -m venv "$venv" || { echo "setup: python3 -m venv failed: install Python's venv module (Debian/Ubuntu: sudo apt install python3-venv)" >&2; exit 1; }
+        "$venv/bin/python" -m pip install --quiet "ruff=={{ruff_version}}"
+    fi
+
+[windows]
+_ruff:
+    $venv = "target/tools/ruff"; $ruff = "$venv/Scripts/ruff.exe"; $have = if (Test-Path $ruff) { & $ruff --version } else { "" }; if ($have -ne "ruff {{ruff_version}}") { if (Test-Path $venv) { Remove-Item -Recurse -Force $venv }; python -m venv $venv; & "$venv/Scripts/python.exe" -m pip install --quiet "ruff=={{ruff_version}}"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
 
 fmt:
     cargo fmt --all
@@ -23,7 +63,18 @@ clippy:
     cargo clippy --all-targets -- -D warnings
     cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-lint: fmt-check clippy
+lint: fmt-check clippy lint-python
+
+# Lint and format check of the Python package with the pinned ruff (rules in bindings/python/pyproject.toml)
+[unix]
+lint-python: _ruff
+    target/tools/ruff/bin/ruff check bindings/python
+    target/tools/ruff/bin/ruff format --check bindings/python
+
+[windows]
+lint-python: _ruff
+    target/tools/ruff/Scripts/ruff.exe check bindings/python; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    target/tools/ruff/Scripts/ruff.exe format --check bindings/python
 
 # The Python package from the source tree, loading target/debug/libmmreg.so
 py_env := "MMREG_LIB_PATH=target/debug/libmmreg.so PYTHONPATH=bindings/python"
@@ -45,24 +96,46 @@ test: && examples
     cargo test
     cargo test --workspace --all-features
 
-# Python binding tests against target/debug/libmmreg.so
+# Python binding tests against target/debug/libmmreg.so, with `python3` or the interpreter given
 [unix]
-test-python:
+test-python python="python3":
     cargo build -p mmreg-capi
-    {{py_env}} python3 -m unittest discover -s bindings/python/tests -v
+    {{py_env}} {{python}} -W error -m unittest discover -s bindings/python/tests -v
 
-# Runs the mock-device examples. The hardware examples (`uio_irq`) are only compiled: `cargo test`
-# builds examples/*.rs and the C interop test bindings/c/examples/*.c.
+# Python binding tests on Python 3.8, the oldest version `requires-python` allows (needs `uv`)
+[unix]
+test-python-oldest:
+    uv python install 3.8
+    {{just_executable()}} test-python "$(uv python find 3.8)"
+
+# Tests on the minimum supported Rust ({{msrv}}, the Rust of Yocto 5.0 "scarthgap") with the
+# committed Cargo.lock
+msrv:
+    rustup toolchain install {{msrv}} --profile minimal
+    cargo +{{msrv}} test --locked --no-default-features
+    cargo +{{msrv}} test --locked --all-features
+    cargo +{{msrv}} test --locked -p mmreg-capi
+    cargo +{{msrv}} test --locked -p mmreg-capi --all-features
+
+# Runs the mock-device examples and validates the example block and instance files. The hardware
+# examples (`uio_irq`) are only compiled: `cargo test` builds examples/*.rs and the C interop test
+# bindings/c/examples/*.c.
 [unix]
 examples:
     cargo run --quiet --example mock_quickstart
+    cargo run --quiet --example named_registers
+    cargo run --quiet --example shared_device
     cargo build -p mmreg-capi
     {{py_env}} python3 bindings/python/examples/quickstart.py
+    {{py_env}} python3 bindings/python/examples/by_name.py
+    PYTHONPATH=bindings/python python3 -m mmreg check bindings/python/examples/blocks/*.json bindings/python/examples/instances/*.json
     python3 -m py_compile bindings/python/examples/uio_irq.py
 
 [windows]
 examples:
     cargo run --quiet --example mock_quickstart
+    cargo run --quiet --example named_registers
+    cargo run --quiet --example shared_device
 
 # Python wheel bundling a release libmmreg.so, in target/wheels/: `just python-wheel` for this
 # machine's CPU, or `just python-wheel <triple>` for a glibc target built with `cross`
@@ -113,6 +186,7 @@ python-wheel-test: python-wheel
     PY
     env -u MMREG_LIB_PATH -u PYTHONPATH ./bin/python -m unittest discover -s ../../bindings/python/tests
     env -u MMREG_LIB_PATH -u PYTHONPATH ./bin/python ../../bindings/python/examples/quickstart.py
+    env -u MMREG_LIB_PATH -u PYTHONPATH ./bin/python ../../bindings/python/examples/by_name.py
 
 [windows]
 python-wheel-test:
@@ -137,7 +211,7 @@ package-check:
 
 # Release builds of every target in targets.txt with `cross`: bring-up tools, so with `debug`
 [unix]
-build-targets:
+build-targets: setup-cross
     #!/usr/bin/env sh
     set -eu
     for target in $(tr -d '\r' < targets.txt | grep -v '^#' | grep -v '^$'); do
@@ -148,6 +222,48 @@ build-targets:
 [windows]
 build-targets:
     Get-Content targets.txt | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" -and -not $_.StartsWith("#") } | ForEach-Object { Write-Host "=== $_"; cross build --release --features debug --target $_; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+
+# Checks that a release tag (`v1.4.1`) matches every version in the repository and that the
+# changelog has an entry for it. The release workflow runs it before anything is published.
+[unix]
+release-check tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+    IFS=. read -r major minor patch <<< "$version"
+    fail=0
+    check() { grep -qF -- "$2" "$1" || { echo "release-check: $1 does not contain '$2'" >&2; fail=1; }; }
+    [ "{{tag}}" = "v$version" ] || { echo "release-check: tag {{tag}} is not v$version (Cargo.toml)" >&2; fail=1; }
+    check bindings/c/Cargo.toml "version = \"$version\""
+    check bindings/c/mmreg.pc "Version: $version"
+    check bindings/c/include/mmreg.h "#define MMREG_VERSION_MAJOR $major"
+    check bindings/c/include/mmreg.h "#define MMREG_VERSION_MINOR $minor"
+    check bindings/c/include/mmreg.h "#define MMREG_VERSION_PATCH $patch"
+    check bindings/python/mmreg/__init__.py "__version__ = \"$version\""
+    check changelog.md "* **[$version]**"
+    [ "$fail" = 0 ] && echo "release-check: v$version OK"
+    exit "$fail"
+
+# Release assets in target/dist/: the CLI of every target in targets.txt (`debug` build, one
+# tar.gz each), a Python wheel per glibc target, and SHA256SUMS. Needs Docker + cross.
+[unix]
+dist: build-targets
+    #!/usr/bin/env bash
+    set -euo pipefail
+    version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+    dist=target/dist
+    stage=target/dist-stage
+    rm -rf "$dist" "$stage" target/wheels && mkdir -p "$dist" "$stage"
+    for target in $(tr -d '\r' < targets.txt | grep -v '^#' | grep -v '^$'); do
+        name="mmreg-$version-$target"
+        mkdir -p "$stage/$name"
+        cp "target/$target/release/mmreg" README.md LICENSE.txt changelog.md "$stage/$name/"
+        tar -czf "$dist/$name.tar.gz" -C "$stage" "$name"
+        case "$target" in *-linux-gnu*) {{just_executable()}} python-wheel "$target" ;; esac
+    done
+    cp target/wheels/*.whl "$dist/"
+    (cd "$dist" && sha256sum -- * > SHA256SUMS)
+    ls -l "$dist"
 
 clean:
     cargo clean

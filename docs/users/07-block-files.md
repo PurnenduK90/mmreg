@@ -1,9 +1,5 @@
 # 7. Block Files (`mmreg-block/1`)
 
-> [!NOTE]
-> **Draft specification, not implemented yet** (planned for 1.3, see [TODO](../../TODO.md)).
-> Comments on the format are welcome until it ships; after that, `/1` only changes additively.
-
 A block file describes one IP block: its registers, bitfields, enumerations, and how each field
 behaves on read and write. The **mmreg Python package** reads block files to give register access
 by name for debugging, bring-up and experiments:
@@ -29,7 +25,7 @@ block file, define registers inline in Python (`d.define(...)`, see [Python API]
 
 The format belongs to `mmreg` and is tied to no register generator, description language or SoC.
 A generator emits it as one more output (dropping hardware-only keys such as ports and counters),
-an importer converts CMSIS-SVD (later IP-XACT), or a person writes it.
+or a person writes it.
 
 ---
 
@@ -140,8 +136,8 @@ register without fields is one field covering all its bits.
 | `onwrite` | | Write side effect: `woclr`, `woset`, `wot`, `wzc`, `wzs`, `wzt`, `wclr`, `wset` |
 | `onread` | | Read side effect: `rclr`, `rset` |
 | `singlepulse` | `false` | With `sw: "w"`: writing 1 makes a one-cycle pulse; the field reads 0 |
-| `hw` | `"r"` | Hardware access; `w` / `rw` means hardware changes the value (status, counters): shown as volatile by `watch` and `dump` |
-| `reset` | `0` | Reset value; `dump(diff_reset=True)` compares against it |
+| `hw` | `"r"` | Hardware access; `w` / `rw` means hardware changes the value (status, counters): shown as volatile, a `~` after the name (`CHANGE~=1`), by `dump`, `print(d.R)` and `watch` |
+| `reset` | `0` | Reset value; `dump(diff_reset=True)` compares against it. `"x"`: no reset value (unknown after reset); the field is left out of that comparison |
 | `encode` | | Name of an enumeration in `enum` |
 | `desc`, `name` | | Description, display name |
 
@@ -237,7 +233,8 @@ cannot be decoded with a stale block file, and lookup reads a few sysfs files an
 **Search paths**, first match wins:
 - block files: `$MMREG_BLOCKS` (`:`-separated directories), `/etc/mmreg/blocks/`,
   `/usr/share/mmreg/blocks/`;
-- instance files: `$MMREG_INSTANCES` (`:`-separated files), then every `/etc/mmreg/instances.d/*.json`.
+- instance files: `$MMREG_INSTANCES` (`:`-separated files or directories, a directory meaning its
+  `*.json` files in name order), then every `/etc/mmreg/instances.d/*.json`.
 
 IP recipes install block files into `/usr/share/mmreg/blocks/`; local overrides go into
 `/etc/mmreg/blocks/`. Both belong in development images only.
@@ -266,7 +263,7 @@ without UIO, and to attach prerequisite checks. Instances are object keys, as in
 | `uio` | one of `uio` / `at` | UIO device name; window from sysfs |
 | `uio_map` | no (`0`) | Region index of the UIO device (`maps/mapN`) |
 | `at` | one of `uio` / `at` | Physical address; access through `/dev/mem`, which needs a `debug` build of `libmmreg` |
-| `checks` | no | Prerequisites run before the block is touched: same JSON objects as a safety profile's `"checks"` (`name`, `addr`, `mask`, `expected`) |
+| `checks` | no | Prerequisites run before the block is touched: same JSON objects as a safety profile's `"checks"` (`name`, `addr`, `mask`, `expected`). Skipped with `force=True` or `mock=True`, like the library's pre-flight checks; outside a UIO region they need a `debug` `libmmreg` (`/dev/mem`) |
 
 An instance in a file takes precedence over a UIO device of the same name. Two files defining one
 instance name is an error (`[E_INSTANCE_DUPLICATE]`).
@@ -275,12 +272,13 @@ instance name is an error (`[E_INSTANCE_DUPLICATE]`).
 
 ## Python API
 
-Planned shape (1.3); the package talks to the hardware through `libmmreg` (1.2), so its locking
-and interrupt handling are the same as for C and Rust programs.
+The package talks to the hardware through `libmmreg`, so its locking and interrupt handling are the
+same as for C and Rust programs.
 
 ```python
 import mmreg
 
+print(mmreg.list())                        # discovered instances and whether their device is present
 d = mmreg.open("gpio0")                    # or mmreg.open(block="acme,gpio-1.0", uio="gpio0")
 d.CTRL                                     # register: read, decoded on print
 d.CTRL.MODE                                # field value (enum name when it has one)
@@ -288,6 +286,7 @@ d.CTRL.MODE = "OPEN_DRAIN"                 # field write, access rules applied
 d.CTRL = 0x0000_0001                       # whole-register write
 d.DEBOUNCE[3]                              # array element
 d.dump(diff_reset=True)                    # every register, skipping read side effects
+d.watch("IRQ_STATUS.CHANGE", interval=0.1) # poll by name (or d.CTRL.MODE.watch()), Ctrl-C to stop
 with d.lock():                             # several accesses under one lock
     ...
 d.wait_irq(timeout=1.0)                    # UIO interrupt, None on timeout
@@ -296,8 +295,15 @@ scratch = d.define("SCRATCH", at=0x40, fields={"LO": "15:0", "HI": "31:16"})
 scratch.HI = 0xBEEF                        # inline definition, no block file needed
 ```
 
+Registers, groups and fields are attributes, found ignoring case. A name that is also an attribute
+of the object (`Device.size`, `lock`, `dump`; a register's `name`, `offset`, `reset`, `read`, ...)
+keeps the attribute: reach the register or field by its exact name (`d.SIZE`, `d.CTRL.NAME`) or by
+index (`d["size"]`, `d.CTRL["name"] = 1`). Assigning such an attribute raises `[E_INVALID_ARG]`, so
+it never writes hardware by accident.
+
 `python -m mmreg check <file.json>` validates block and instance files without hardware, for
-generators' CI.
+generators' CI. A worked example with both file kinds that runs without hardware:
+[`bindings/python/examples/by_name.py`](../../bindings/python/examples/by_name.py).
 
 ---
 

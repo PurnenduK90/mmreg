@@ -17,9 +17,10 @@ examples, so they stay in step with the API:
 
 | | Mock device (runs anywhere) | UIO interrupt loop (hardware) |
 | :--- | :--- | :--- |
-| Rust | [`examples/mock_quickstart.rs`](../../examples/mock_quickstart.rs): `cargo run --example mock_quickstart` | [`examples/uio_irq.rs`](../../examples/uio_irq.rs): `cargo run --example uio_irq -- <uio name>` |
-| C | [`bindings/c/examples/quickstart.c`](../../bindings/c/examples/quickstart.c) | [`bindings/c/examples/uio_irq.c`](../../bindings/c/examples/uio_irq.c) |
-| Python | [`bindings/python/examples/quickstart.py`](../../bindings/python/examples/quickstart.py) | [`bindings/python/examples/uio_irq.py`](../../bindings/python/examples/uio_irq.py) |
+| Rust | [`mock_quickstart.rs`](../../examples/mock_quickstart.rs) (`Device` tour: widths, read-modify-write, locks, write-1-to-clear); [`named_registers.rs`](../../examples/named_registers.rs) (`Interface`, [§5](#5-interface-register-and-subregister)); [`shared_device.rs`](../../examples/shared_device.rs) (`Arc<Device>` across threads, [§2](#2-concurrency-thread-safety-and-sequence-locks-devlock)). Run with `cargo run --example <name>` | [`examples/uio_irq.rs`](../../examples/uio_irq.rs): `cargo run --example uio_irq -- <uio name>` |
+| C | [`quickstart.c`](../../bindings/c/examples/quickstart.c); production pattern with a generated register header: [`generated_header.c`](../../bindings/c/examples/generated_header.c) + [`acme_gpio_regs.h`](../../bindings/c/examples/acme_gpio_regs.h) ([§4](#4-generated-code-guide-rust-constants--c-headers)) | [`bindings/c/examples/uio_irq.c`](../../bindings/c/examples/uio_irq.c) |
+| Python | [`bindings/python/examples/quickstart.py`](../../bindings/python/examples/quickstart.py); by name from block files: [`by_name.py`](../../bindings/python/examples/by_name.py) | [`bindings/python/examples/uio_irq.py`](../../bindings/python/examples/uio_irq.py) |
+| Safety profile | [`examples/profiles/zynqmp_gem3.json`](../../examples/profiles/zynqmp_gem3.json) (`--validate`, [Safety](05-safety-and-preflight.md#stage-3-safety-profiles---validate-profilejson)) | |
 
 ---
 
@@ -108,6 +109,11 @@ fn transfer_word(dev: &Device, payload: u32) -> Result<u32, MmregError> {
 }
 ```
 
+To read a **range of consecutive words** (a register dump, `mmreg read --count N`) without holding
+every page's lock at once, use `dev.read_block(offset, width, &mut buf)?`: it checks the whole range
+first, then holds one lock per page (of the kernel's page size) across the words in that page, so
+other programs wait for at most one page and the range may be any size.
+
 ---
 
 ## 3. UIO Interrupts (`irq_wait` and `irq_unmask`)
@@ -186,6 +192,10 @@ pub const fn field_prep(field_val: u32, mask: u32, shift: u32) -> u32 {
 }
 ```
 
+A complete C version of this pattern, with field writers that follow the rules below, is
+[`acme_gpio_regs.h`](../../bindings/c/examples/acme_gpio_regs.h), used by
+[`generated_header.c`](../../bindings/c/examples/generated_header.c).
+
 ### Access-Type Rules for Code Generators
 
 A bus write always carries the whole register: `write_u32(OFFSET, 1 << 8)` writes `0` to the other
@@ -246,7 +256,7 @@ fn main() -> Result<(), MmregError> {
         ),
     ];
 
-    // 0x1000-byte window at 0xA000_0000
+    // 0x1000-byte window at 0xA000_0000 (runnable mock version: examples/named_registers.rs)
     let mut axi_dev = Interface::new("axi_controller", 0xA000_0000, 0x1000, registers);
 
     // Optional: validate and map once for a batch of accesses.
@@ -269,6 +279,10 @@ fn main() -> Result<(), MmregError> {
     Ok(())
 }
 ```
+
+A value wider than the subregister is masked to it (`write_subregister("ctrl", "mode", 0x1F)`
+writes `0xF`), so it never changes neighbouring fields. The Python binding refuses such a value
+with `[E_INVALID_ARG]` instead.
 
 > [!WARNING]
 > `SubRegister` has no access type: `write_subregister` masks only the field being written, so in a
@@ -434,21 +448,24 @@ with Device.open_uio("axi_gpio") as d:
         d.write_u32(0x14, status)
 
     # Inline register and bitfield definitions for interactive experiments without a block file
-    d.define("CTRL", offset=0x08, fields={"EN": "0", "MODE": "7:4"})
+    d.define("CTRL", at=0x08, fields={"EN": "0", "MODE": "7:4"})  # `offset=` is accepted too
     d.CTRL.EN = True         # 1-bit fields also accept bool
     d.CTRL.MODE = 5          # a value wider than the field raises [E_INVALID_ARG]
     print(f"CTRL = 0x{int(d.CTRL):08X}, MODE = {int(d.CTRL.MODE)}")
 
     # Every field write is a masked read-modify-write; write-1-to-clear bits are written as 0
     # unless they are the field being written
-    d.define("ISR", offset=0x0C, fields={"DONE": "0", "ERR": "1", "MODE": "7:4"}, w1c={"DONE", "ERR"})
+    d.define("ISR", at=0x0C, fields={"DONE": "0", "ERR": "1", "MODE": "7:4"}, w1c={"DONE", "ERR"})
     if d.ISR.DONE == 1:
         d.ISR.DONE = 1       # clears DONE only; MODE is kept and a pending ERR is left alone
 
-    # Wait for an interrupt (None waits without a timeout)
-    if d.irq_wait(500) is not None:
+    # Wait up to 0.5 s for an interrupt (None: no timeout); clear the cause first, then unmask
+    if d.wait_irq(timeout=0.5) is not None:
         d.irq_unmask()
 ```
+
+`d.wait_irq(timeout=seconds)` is the Python form; `d.irq_wait(timeout_ms)` is the same call with
+the C API's integer milliseconds. Both return the cumulative interrupt count, or `None` on timeout.
 
 Hardware is read only when asked for: `int(d.CTRL)`, `d.CTRL.read()`, or `d.CTRL.EN == 1`.
 `repr()` (and so a REPL or debugger showing `d.ISR`) prints the definition without reading the
@@ -466,3 +483,39 @@ pickling, so `multiprocessing` workers return it intact. A missing register or f
 an `OSError`, and `E_NOT_COPYABLE` also a `TypeError`. Field bit specifications are `"7:4"`,
 `"[7:4]"`, `"0"`, `0` or `(7, 4)` (decimal or `0x` hex); anything else, or overlapping fields,
 raises `E_SUBREG_RANGE`. Installing the package: [Installation](02-installation.md#python-package).
+
+### Access by Name from Block Files
+
+For debugging and bring-up, the package also reads [block files](07-block-files.md) (JSON
+descriptions of an IP block's registers, fields and enumerations, usually emitted by the register
+generator). `mmreg.open` finds the block file from the UIO device's Device Tree `compatible`, or
+from an instance file, and returns the same `Device` with the registers as attributes:
+
+```python
+import mmreg
+
+print(mmreg.list())                      # instances found and whether their device is present
+with mmreg.open("gpio0") as d:           # UIO name -> of_node/compatible -> <compatible>.json
+    print(d.CTRL)                        # CTRL @ 0x08 = 0x0000_0003  (EN=1, MODE=OPEN_DRAIN, RESTART=0)
+    d.CTRL.MODE = "OPEN_DRAIN"           # enum names; a masked read-modify-write under the lock
+    d.IRQ_STATUS.CHANGE = 0x01           # write-1-to-clear: the other bits are written as 0
+    d.DEBOUNCE[3].CYCLES = 10            # register arrays and groups
+    fifo = d.EVENT_FIFO.read(side_effects=True)  # read-to-clear needs side_effects=True
+    print(d.dump(diff_reset=True))       # registers that differ from reset; rclr ones are skipped
+    d.watch("IRQ_STATUS.CHANGE", interval=0.1, count=10)  # poll and print transitions
+```
+
+Field writes follow the access type of every field of the register (`sw`, `onwrite`, `onread`,
+`singlepulse`), so a write never changes another field or clears a pending bit; accesses the
+access types forbid raise `E_READ_ONLY`, `E_WRITE_ONLY`, `E_RMW_UNSAFE`, `E_READ_SIDE_EFFECT` or
+`E_ACCESS_DENIED` ([rules](07-block-files.md#access-behaviour)). Lookups are case-insensitive, so a
+register or field whose name is also a `Device` or register attribute (`SIZE`, `NAME`, `RESET`,
+`READ`, ...) is reached by its exact upper-case name or by index: `d.SIZE` or `d["size"]`,
+`d.CTRL["name"] = 1`; assigning the attribute (`d.size = 1`, `d.CTRL.name = 1`) raises
+`E_INVALID_ARG` instead of writing hardware.
+
+An instance's `checks` run before its window is mapped, except with `force=True` or `mock=True`;
+outside a UIO region they read `/dev/mem` and so need a `debug` build of `libmmreg`
+(`E_DEBUG_DISABLED` otherwise). `python -m mmreg check <file.json> ...` validates block and instance
+files without hardware, for a generator's CI. `mmreg.open` and `mmreg.list` are not exported by
+`from mmreg import *`, which would shadow the built-in `open` and `list`.
